@@ -444,6 +444,29 @@ pub(crate) fn swap_rows(
     }
 }
 
+/// C++: `ExtendSub` (harvest.cpp:840-856).
+///
+/// `mean_f0` is hoisted OUTSIDE the section loop (harvest.cpp:845) and never
+/// reset: each iteration accumulates its section sum into the previous
+/// section's mean and divides by the CURRENT section length, so section *i*
+/// is selected on `S_i + mean_{i-1} > threshold` — a cross-section gate.
+/// The accumulate/divide pair runs UNCONDITIONALLY: `ed == st` divides by
+/// `0.0` (+inf/NaN poisons all later gates) and `ed < st` divides by a
+/// negative number (C++ can then SELECT there) — both are IEEE-754 totals
+/// in Rust, so no guard is applied and the poisoning behaviour is preserved
+/// (HARVEST-02: dropping it diverged from C++).
+///
+/// Two deliberate deviations from C++ (both documented, both fidelity-safe):
+///  a. Memory guard: C++ reads `extended_f0[i][st..ed)` unguarded (an OOB
+///     read is UB); Rust only performs the SUM when
+///     `0 <= st && st <= ed && ed as usize <= row.len()`. A failing guard
+///     contributes 0.0 — it skips the sum only (continue-style before
+///     accumulation), never the `mean_f0 += sum; mean_f0 /= len` update,
+///     because that update is what replicates the C++ accumulator.
+///  b. Consequently, on an out-of-range section the Rust accumulator stays
+///     clean where C++ would accumulate garbage — unavoidable without UB.
+///     In-pipeline this never fires: `Extend` produces shifted boundaries
+///     within `[1, f0_length - 2]`.
 pub(crate) fn extend_sub(
     extended_f0: &[Vec<f64>],
     boundary_list: &[i32],
@@ -453,15 +476,30 @@ pub(crate) fn extend_sub(
 ) -> usize {
     let threshold = 2200.0;
     let mut count = 0;
+    // harvest.cpp:845 — declared once, outside the loop.
+    let mut mean_f0 = 0.0f64;
     for i in 0..number_of_sections {
-        let st = boundary_list[i * 2] as usize;
-        let ed = boundary_list[i * 2 + 1] as usize;
-        if ed <= st || ed > extended_f0[i].len() {
-            continue;
+        // Work in the signed i32 domain: C++ `st`, `ed` and `ed - st` are
+        // signed ints; casting to usize first could underflow/panic.
+        let st = boundary_list[i * 2];
+        let ed = boundary_list[i * 2 + 1];
+        // `wrapping_sub` only guards the pathological case where the boundary
+        // values are extreme i32s (a signed-overflow panic in debug builds);
+        // C++ there is UB that wraps on two's-complement hardware, so the
+        // wrapping result is the faithful choice. All in-pipeline boundaries
+        // are far from the range and take the identical value.
+        let len = ed.wrapping_sub(st);
+        let mut sum = 0.0f64;
+        // Deviation (a): the guard skips ONLY the sum, never the update.
+        if st >= 0 && st <= ed && (ed as usize) <= extended_f0[i].len() {
+            sum = extended_f0[i][st as usize..ed as usize].iter().sum();
         }
-        let sum: f64 = extended_f0[i][st..ed].iter().sum();
-        let mean_f0 = sum / (ed - st) as f64;
-        if mean_f0 > 0.0 && threshold / mean_f0 < (ed - st) as f64 {
+        // harvest.cpp:850-851 — unconditional.
+        mean_f0 += sum;
+        mean_f0 /= len as f64;
+        // harvest.cpp:852 — no `mean_f0 > 0` conjunct: C++ selects on
+        // negative means and propagates NaN/inf through the accumulator.
+        if threshold / mean_f0 < len as f64 {
             swap_rows(selected_extended_f0, selected_boundary_list, count, i);
             count += 1;
         }
@@ -700,6 +738,60 @@ mod tests {
         let mut order2 = [0usize, 1];
         make_sorted_order(&boundary_list2, 2, &mut order2);
         assert_eq!(order2, [0, 1]);
+    }
+
+    #[test]
+    fn extend_sub_cross_section_mean_accumulation() {
+        // Hand-computed multi-section case pinning C++ ExtendSub arithmetic
+        // (HARVEST-02). Rows of len 30; 145.0 INSIDE each [st, ed) range,
+        // 0.0 outside (sums outside the ranges would be undefined).
+        // Rust sums `[st..ed)` exclusive, matching C++ `for (j = st; j < ed)`.
+        //
+        // Two sections, boundary_list = [0, 15, 15, 30]:
+        //   S0 = 145*15 = 2175; mean_0 = (0 + 2175)/15 = 145;
+        //     gate 2200/145 ~= 15.172 < 15  -> false -> DROP.
+        //   S1 = 2175;        mean_1 = (145 + 2175)/15 = 154.666..;
+        //     gate 2200/154.667 ~= 14.224 < 15 -> true -> KEEP (C++ keeps:
+        //     S1 + mean_0 = 2320 > 2200).
+        // A per-section mean (pre-fix) drops BOTH sections (count 0,
+        // selected untouched) — this test fails pre-fix by construction.
+        //
+        // selected/selected_boundary must be pre-sized clones: the fn only
+        // compacts via swap_rows(count, i) with count <= i, so rows land in
+        // the selected slots by swapping the caller-provided buffers.
+        let row0: Vec<f64> = (0..30).map(|j| if j < 15 { 145.0 } else { 0.0 }).collect();
+        let row1: Vec<f64> = (0..30).map(|j| if j >= 15 { 145.0 } else { 0.0 }).collect();
+        let boundary = [0i32, 15, 15, 30];
+        let extended = vec![row0.clone(), row1.clone()];
+        let mut selected = extended.clone();
+        let mut sel_boundary = boundary.to_vec();
+        let count = extend_sub(&extended, &boundary, 2, &mut selected, &mut sel_boundary);
+        assert_eq!(count, 1, "C++ keeps exactly the section-1 row");
+        assert_eq!(selected[0], row1, "selected[0] must be the section-1 row");
+        assert_eq!(&sel_boundary[0..2], &[15, 30]);
+
+        // Third section locks the >2-section accumulation:
+        //   row2 = 140.0 on [15..30): S2 = 140*15 = 2100;
+        //   mean_2 = (154.666.. + 2100)/15 = 150.311..;
+        //   gate 2200/150.311 ~= 14.636 < 15 -> true -> KEEP
+        //   (S2 + mean_1 = 2254.67 > 2200).
+        let row2: Vec<f64> = (0..30).map(|j| if j >= 15 { 140.0 } else { 0.0 }).collect();
+        let boundary3 = [0i32, 15, 15, 30, 15, 30];
+        let extended3 = vec![row0.clone(), row1.clone(), row2.clone()];
+        let mut selected3 = extended3.clone();
+        let mut sel_boundary3 = boundary3.to_vec();
+        let count3 = extend_sub(
+            &extended3,
+            &boundary3,
+            3,
+            &mut selected3,
+            &mut sel_boundary3,
+        );
+        assert_eq!(count3, 2, "C++ keeps sections 1 and 2");
+        assert_eq!(selected3[0], row1);
+        assert_eq!(selected3[1], row2);
+        assert_eq!(&sel_boundary3[0..2], &[15, 30]);
+        assert_eq!(&sel_boundary3[2..4], &[15, 30]);
     }
 
     #[test]

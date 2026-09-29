@@ -44,6 +44,34 @@ void gen_harm_chirp(double *x, int n) {
   }
 }
 
+// Two voiced sections: 1.4 s of 300 Hz harmonics, silence, then a short
+// 75 Hz trailing blip (455 samples ending at sample 31996).
+//
+// Multi-section input exercising ExtendSub's cross-section mean accumulation
+// (FIX-03/HARVEST-02). The first section leaves mean_f0 ~= 300; the blip's
+// extended sum is ~= 2045 <= 2200, so C++ (gate: S_i + mean_{i-1} > 2200)
+// keeps it, while a per-section gate (S_i > 2200) drops the blip entirely.
+// The literal "0.7 s + 0.3 s silence" x2 at 145 Hz pattern was tested first:
+// its sections each sum far above 2200, so both sections survive either gate
+// and no ExtendSub difference is observable.
+void gen_multisection(double *x, int n) {
+  for (int i = 0; i < n; ++i) x[i] = 0.0;
+  const int kBlipEnd = 31996;
+  const int kBlipLen = 455;
+  for (int i = 0; i < n; ++i) {
+    double t = (double)i / kFs;
+    if (i < (int)(1.4 * kFs)) {
+      double v = 0.0;
+      for (int k = 1; k <= 4; ++k) v += (0.5 / k) * sin(2.0 * M_PI * 300.0 * k * t);
+      x[i] = v;
+    } else if (i >= kBlipEnd - kBlipLen && i < kBlipEnd) {
+      double v = 0.0;
+      for (int k = 1; k <= 4; ++k) v += (0.5 / k) * sin(2.0 * M_PI * 75.0 * k * t);
+      x[i] = v;
+    }
+  }
+}
+
 void gen_speech_like(double *x, int n) {
   for (int i = 0; i < n; ++i) {
     double t = (double)i / kFs;
@@ -156,6 +184,8 @@ int main(int argc, char **argv) {
   write_in(outdir + "/silence.in", kFs, kLength, x);
   write_out(outdir + "/silence.out", option.frame_period, f0_length, f0, tp);
   printf("silence generated\n");
+
+  process("multisection", gen_multisection);
 
   delete[] tp;
   delete[] f0;

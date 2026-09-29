@@ -15,6 +15,7 @@ const TEST_NAMES: &[&str] = &[
     "speech_like",
     "noise",
     "silence",
+    "multisection",
 ];
 
 fn vectors_dir() -> PathBuf {

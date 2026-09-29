@@ -135,6 +135,17 @@ pub(crate) fn get_waveform_and_spectrum(
     forward.forward();
 }
 
+/// C++: `GetFilteredSignal` (harvest.cpp:99-146).
+///
+/// Reproduces the C++ in-place convolution exactly, including the mirror
+/// write to `fft_size - i - 1` (harvest.cpp:129-132, ≡ dio.cpp:324-327):
+/// at `i = fft_size/2` the mirror store lands on bin `fft_size/2 - 1`
+/// *after* that bin was read, so bins `fft_size/2 - 1` and `fft_size/2`
+/// both end as `Y[n/2] * Y[n/2-1] * F[n/2-1]` and both are consumed by the
+/// c2r. The mirror destination does not fit in the `fft_size/2 + 1`
+/// wrapper buffers, so — exactly like `dio::get_filtered_signal`
+/// (dio/mod.rs:491-507) — the convolution runs in a full-size temp `h`
+/// and only `h[..half+1]` is copied into `inverse.spectrum` (HARVEST-06).
 #[allow(dead_code, clippy::needless_range_loop, clippy::too_many_arguments)]
 pub(crate) fn get_filtered_signal_harvest(
     boundary_f0: f64,
@@ -163,19 +174,37 @@ pub(crate) fn get_filtered_signal_harvest(
     }
     forward.forward();
     let half = fft_size / 2;
-    for i in 0..=half {
+    // Full-size convolution temp (dio/mod.rs:491): the C++ mirror store
+    // `fft_size - i - 1` never fits in the fft_size/2+1 wrapper buffers.
+    let mut h = vec![Complex::new(0.0, 0.0); fft_size];
+    let copy = (half + 1).min(forward.spectrum.len());
+    h[..copy].copy_from_slice(&forward.spectrum[..copy]);
+    // Bin 0 is handled outside the loop (harvest.cpp:115-121).
+    {
+        let y0 = if !y_spectrum.is_empty() {
+            Complex::new(y_spectrum[0][0], y_spectrum[0][1])
+        } else {
+            Complex::new(0.0, 0.0)
+        };
+        let tmp = y0.re * h[0].re - y0.im * h[0].im;
+        h[0].im = y0.re * h[0].im + y0.im * h[0].re;
+        h[0].re = tmp;
+    }
+    for i in 1..=half {
         let y_c = if i < y_spectrum.len() {
             Complex::new(y_spectrum[i][0], y_spectrum[i][1])
         } else {
             Complex::new(0.0, 0.0)
         };
-        let f_c = if i < forward.spectrum.len() {
-            forward.spectrum[i]
-        } else {
-            Complex::new(0.0, 0.0)
-        };
-        inverse.spectrum[i] = y_c * f_c;
+        // In-place product into h[i], then mirror to h[fft_size - i - 1]
+        // in the same iteration (transliterates dio/mod.rs:499-506).
+        let tmp = y_c.re * h[i].re - y_c.im * h[i].im;
+        h[i].im = y_c.re * h[i].im + y_c.im * h[i].re;
+        h[i].re = tmp;
+        h[fft_size - i - 1] = h[i];
     }
+    let copy = (half + 1).min(inverse.spectrum.len());
+    inverse.spectrum[..copy].copy_from_slice(&h[..copy]);
     inverse.inverse();
     let index_bias = filter_length_half + 1;
     let copy_len = y_length.min(filtered_signal.len());
@@ -548,6 +577,68 @@ pub(crate) fn overlap_f0_candidates(
     }
 }
 
+/// Synthetic frame + the two convolution references used by the HARVEST-06
+/// tests: `h_quirk` replicates the C++ in-place convolution with the mirror
+/// write; `h_clean` is a clean element-wise product.
+#[cfg(test)]
+fn mirror_quirk_fixture(
+    fft_size: usize,
+) -> (Vec<FftComplex>, Vec<Complex<f64>>, Vec<Complex<f64>>) {
+    let half = fft_size / 2;
+    let y_spectrum: Vec<FftComplex> = (0..=half)
+        .map(|i| {
+            let a = ((i as f64 + 1.0) * 0.017).sin() + 0.25;
+            let b = ((i as f64 + 1.0) * 0.043).cos() - 0.35;
+            [a, b]
+        })
+        .collect();
+    let yv = |i: usize| -> Complex<f64> {
+        if i < y_spectrum.len() {
+            Complex::new(y_spectrum[i][0], y_spectrum[i][1])
+        } else {
+            Complex::new(0.0, 0.0)
+        }
+    };
+    // Filter spectrum: same construction as the get_filtered_signal_harvest
+    // prologue (boundary_f0 = 200, fs = 16000).
+    let (fs, boundary_f0) = (16000.0f64, 200.0f64);
+    let filter_length_half = matlab_round(fs / boundary_f0 * 2.0) as usize;
+    let filter_len = filter_length_half * 2 + 1;
+    let mut forward = ForwardRealFFT::new(fft_size);
+    forward.waveform.fill(0.0);
+    if filter_len <= fft_size {
+        crate::common::nuttall_window(filter_len, &mut forward.waveform[..filter_len]);
+        for i in 0..filter_len {
+            let k = i as isize - filter_length_half as isize;
+            let phase = 2.0 * std::f64::consts::PI * boundary_f0 * k as f64 / fs;
+            forward.waveform[i] *= phase.cos();
+        }
+    }
+    forward.forward();
+    let f = forward.spectrum.clone();
+
+    let mut h_quirk = vec![Complex::new(0.0, 0.0); fft_size];
+    h_quirk[..half + 1].copy_from_slice(&f[..half + 1]);
+    {
+        let y0 = yv(0);
+        let tmp = y0.re * h_quirk[0].re - y0.im * h_quirk[0].im;
+        h_quirk[0].im = y0.re * h_quirk[0].im + y0.im * h_quirk[0].re;
+        h_quirk[0].re = tmp;
+    }
+    for i in 1..=half {
+        let y_c = yv(i);
+        let tmp = y_c.re * h_quirk[i].re - y_c.im * h_quirk[i].im;
+        h_quirk[i].im = y_c.re * h_quirk[i].im + y_c.im * h_quirk[i].re;
+        h_quirk[i].re = tmp;
+        h_quirk[fft_size - i - 1] = h_quirk[i];
+    }
+    let mut h_clean = vec![Complex::new(0.0, 0.0); fft_size];
+    for i in 0..=half {
+        h_clean[i] = yv(i) * f[i];
+    }
+    (y_spectrum, h_quirk, h_clean)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,6 +679,93 @@ mod tests {
             bound
         );
         assert!(n0 * 7 <= max_candidates, "7*N0 exceeds max_candidates");
+    }
+
+    #[test]
+    fn filtered_signal_harvest_carries_cpp_mirror_quirk() {
+        // HARVEST-06: intentional C++ fidelity. The C++ in-place convolution
+        // (harvest.cpp:122-133) mirror-writes bin n/2 onto bin n/2-1 AFTER
+        // n/2-1 was read, so both end as Y[n/2]*Y[n/2-1]*F[n/2-1] (all three
+        // factors) and both feed the c2r. Pre-fix (clean products) this
+        // test's output comparison fails: the function then matches the
+        // clean variant, not the quirky one.
+        const FFT: usize = 1024;
+        let half = FFT / 2;
+        let (fs, boundary_f0) = (16000.0f64, 200.0f64);
+        let (y_spectrum, h_quirk, h_clean) = mirror_quirk_fixture(FFT);
+        let y_len = y_spectrum.len();
+
+        let mut forward = ForwardRealFFT::new(FFT);
+        let mut inverse = InverseRealFFT::new(FFT);
+        let mut filtered = vec![0.0f64; FFT];
+        get_filtered_signal_harvest(
+            boundary_f0,
+            FFT,
+            fs,
+            &y_spectrum,
+            y_len,
+            &mut forward,
+            &mut inverse,
+            &mut filtered,
+        );
+
+        // Quirk signature on the convolution buffer (HARVEST-06): bins
+        // n/2-1 and n/2 both equal Y[n/2]*Y[n/2-1]*F[n/2-1].
+        let yv = |i: usize| Complex::new(y_spectrum[i][0], y_spectrum[i][1]);
+        let f = &forward.spectrum;
+        let p = {
+            let (a, b) = (yv(half - 1), f[half - 1]);
+            Complex::new(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re)
+        };
+        let e = {
+            let (a, b) = (yv(half), p);
+            Complex::new(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re)
+        };
+        assert_eq!(h_quirk[half - 1], h_quirk[half]);
+        assert_eq!(h_quirk[half], e);
+        assert_ne!(h_quirk[half - 1], h_clean[half - 1], "quirk must bite");
+
+        // The function's output must match the mirrored convolution and not
+        // the clean one, bit-for-bit (same FFT size/planner in-process).
+        let filter_length_half = matlab_round(fs / boundary_f0 * 2.0) as usize;
+        let index_bias = filter_length_half + 1;
+        let sig_from = |buf: &[Complex<f64>]| -> Vec<f64> {
+            let mut inv = InverseRealFFT::new(FFT);
+            inv.spectrum[..half + 1].copy_from_slice(&buf[..half + 1]);
+            inv.inverse();
+            (0..y_len.min(FFT))
+                .map(|i| inv.waveform[i + index_bias])
+                .collect()
+        };
+        let exp_quirk = sig_from(&h_quirk);
+        let exp_clean = sig_from(&h_clean);
+        let got = &filtered[..exp_quirk.len()];
+        let eq_quirk = got == exp_quirk.as_slice();
+        let eq_clean = got == exp_clean.as_slice();
+        assert!(
+            eq_quirk && !eq_clean,
+            "eq_quirk={} eq_clean={} — mirror quirk missing (pre-fix behaviour)",
+            eq_quirk,
+            eq_clean
+        );
+    }
+
+    #[test]
+    fn filtered_signal_harvest_quirk_changes_exactly_two_bins() {
+        // Pre/post-fix diff pinning (HARVEST-06): the mirrored convolution
+        // and the clean element-wise product are bit-identical in every bin
+        // except n/2-1 and n/2. The stashed (pre-fix) run of
+        // filtered_signal_harvest_carries_cpp_mirror_quirk shows the
+        // function matches the clean reference; the fixed run shows it
+        // matches the mirrored reference — hence the pre/post difference is
+        // confined to exactly these two bins.
+        const FFT: usize = 1024;
+        let half = FFT / 2;
+        let (_y, h_quirk, h_clean) = mirror_quirk_fixture(FFT);
+        let differing: Vec<usize> = (0..=half).filter(|&i| h_quirk[i] != h_clean[i]).collect();
+        assert_eq!(differing, vec![half - 1, half]);
+        // (Bins above half receive mirror stores in both the C++ and the
+        // Rust buffer but never reach the half+1 inverse-spectrum copy.)
     }
 
     #[test]
