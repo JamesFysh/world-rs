@@ -280,9 +280,9 @@ pub(crate) fn get_four_zero_crossing_intervals(
     actual_fs: f64,
     scratch: &mut DioZcScratch,
 ) {
-    // Contract guard (DIO-01/HARVEST-01): at y_length 0 the passes below
-    // underflow (`[..y_length - 1]`, `.take(y_length - 1)`); at 1 the peak/
-    // dip passes do. C++ (dio.cpp:424-434) runs empty loops for these
+    // Contract guard (DIO-01/HARVEST-01): at y_length 0 the slice/take
+    // expressions below underflow; at 1 the peak/dip passes hand the engine
+    // length 0. C++ (dio.cpp:424-434) runs empty loops for these
     // lengths and practically yields 0 intervals; zeroing the four counts
     // reproduces that result — the downstream candidate contours zero all
     // frames when any source has fewer than three intervals

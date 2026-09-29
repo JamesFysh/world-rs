@@ -555,9 +555,19 @@ pub fn cheaptrick(
     // `fs` is only known finite-positive here, and an `as i32` form would
     // wrap (astronomic fs -> matlab_round saturates to i64::MAX -> as i32
     // = -1 -> guard passes) or panic in debug (2 * hwl overflows i32).
+    // The LHS saturates (doubling *and* the +1): beyond fs ~1.5e21
+    // matlab_round itself saturates at i64::MAX, and `2 * i64::MAX` (debug)
+    // or `i64::MAX + 1` (debug; wraps negative in release, guard passes)
+    // would fail on an accepted input; saturation keeps the LHS at
+    // i64::MAX so astronomic rates are rejected. Saturation only engages
+    // when n > 2^62 >> the fft_size cap, so the accepted set is unchanged.
     // Precedence: this check runs before the NonFiniteF0 check — a
     // small-fft rejection wins over a non-finite-f0 rejection.
-    if 2 * matlab_round(1.5 * fs / K_DEFAULT_F0) + 1 > option.fft_size as i64 {
+    if 2i64
+        .saturating_mul(matlab_round(1.5 * fs / K_DEFAULT_F0))
+        .saturating_add(1)
+        > option.fft_size as i64
+    {
         return Err(CheapTrickError::InvalidFftSize {
             fft_size: option.fft_size,
         });

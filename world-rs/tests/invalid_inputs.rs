@@ -243,6 +243,7 @@ fn harvest_degenerate_frame_period_no_panic() {
     opt.frame_period = 0.1;
     let res = harvest(&[0.0; 10], 96000.0, &opt)
         .expect("harvest must not panic on degenerate frame period");
+    assert_eq!(res.f0.len(), res.temporal_positions.len());
     assert!(res.f0.iter().all(|&v| v == 0.0));
 }
 
@@ -280,4 +281,20 @@ fn cheaptrick_voiced_window_within_fft_size_still_ok() {
     let sp = cheaptrick(&x, fs, &tpos, &f0, &opt).expect("voiced 241-sample window must pass");
     assert_eq!(sp.len(), 64);
     assert_eq!(sp[0].len(), 129);
+}
+
+#[test]
+// FIX-01 / CHEAPTRICK-01 follow-up (audit): beyond fs ~1.5e21 the guard's
+// matlab_round saturates at i64::MAX; the doubling must saturate too or it
+// panics in debug and wraps negative (guard passes) in release.
+fn cheaptrick_astronomic_sample_rate_rejected() {
+    let fs = 1e30;
+    let mut opt = initialize_cheaptrick_option(fs);
+    opt.fft_size = 256;
+    let x = vec![0.0; 16];
+    let err = cheaptrick(&x, fs, &[0.0], &[0.0], &opt);
+    assert!(matches!(
+        err,
+        Err(world_rs::cheaptrick::CheapTrickError::InvalidFftSize { fft_size: 256 })
+    ));
 }
