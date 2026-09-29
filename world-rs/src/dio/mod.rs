@@ -232,6 +232,14 @@ pub(crate) fn zero_crossing_engine(
     edges: &mut [i32],
     fine_edges: &mut [f64],
 ) -> i32 {
+    // Contract guard (DIO-01): `y_length - 1` underflows at 0. C++
+    // (dio.cpp:357-393) runs empty loops for y_length 0/1 and practically
+    // yields 0 intervals, which is what this returns. Never fires from
+    // dio()/harvest() (`y_length = 1 + x_length/ratio >= 1`); this is
+    // defense-in-depth for direct pub(crate) callers.
+    if y_length == 0 {
+        return 0;
+    }
     let mut edge_count = 0usize;
     for i in 0..y_length - 1 {
         if 0.0 < filtered_signal[i] && filtered_signal[i + 1] <= 0.0 {
@@ -272,6 +280,20 @@ pub(crate) fn get_four_zero_crossing_intervals(
     actual_fs: f64,
     scratch: &mut DioZcScratch,
 ) {
+    // Contract guard (DIO-01/HARVEST-01): at y_length 0 the passes below
+    // underflow (`[..y_length - 1]`, `.take(y_length - 1)`); at 1 the peak/
+    // dip passes do. C++ (dio.cpp:424-434) runs empty loops for these
+    // lengths and practically yields 0 intervals; zeroing the four counts
+    // reproduces that result — the downstream candidate contours zero all
+    // frames when any source has fewer than three intervals
+    // (`get_f0_candidate_contour`, `get_f0_candidate_contour_harvest`).
+    if y_length < 2 {
+        scratch.number_of_negatives = 0;
+        scratch.number_of_positives = 0;
+        scratch.number_of_peaks = 0;
+        scratch.number_of_dips = 0;
+        return;
+    }
     let negatives = zero_crossing_engine(
         &filtered_signal[..y_length],
         y_length,
@@ -1873,6 +1895,39 @@ mod tests {
         assert!(close(zc.peak_intervals[0], 200.0));
         assert!(close(zc.dip_interval_locations[0], 0.0062812500000000004));
         assert!(close(zc.dip_intervals[0], 200.0));
+    }
+
+    // FIX-01 / DIO-01: degenerate lengths must return, not underflow.
+    #[test]
+    fn test_zero_crossing_engine_zero_length_returns_zero() {
+        let n = zero_crossing_engine(&[], 0, 8000.0, &mut [], &mut [], &mut [], &mut []);
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn test_get_four_zero_crossing_intervals_degenerate_lengths() {
+        let mut zc = DioZcScratch {
+            negative_interval_locations: vec![0.0],
+            negative_intervals: vec![0.0],
+            positive_interval_locations: vec![0.0],
+            positive_intervals: vec![0.0],
+            peak_interval_locations: vec![0.0],
+            peak_intervals: vec![0.0],
+            dip_interval_locations: vec![0.0],
+            dip_intervals: vec![0.0],
+            edges: vec![0],
+            fine_edges: vec![0.0],
+            number_of_negatives: 7,
+            number_of_positives: 7,
+            number_of_peaks: 7,
+            number_of_dips: 7,
+        };
+        let mut sig = vec![0.0];
+        get_four_zero_crossing_intervals(&mut sig, 1, 8000.0, &mut zc);
+        assert_eq!(zc.number_of_negatives, 0);
+        assert_eq!(zc.number_of_positives, 0);
+        assert_eq!(zc.number_of_peaks, 0);
+        assert_eq!(zc.number_of_dips, 0);
     }
 
     #[test]

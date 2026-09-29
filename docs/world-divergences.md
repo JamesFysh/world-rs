@@ -12,10 +12,24 @@ C++, the port follows C++. All deviations below are intentional and locked.
 ## Intended safety deviations (typed `Result` where C++ is UB/silent)
 - DIO zero-fills `f0` when `f0_length <= voice_range_minimum` (C++ leaves
   the buffer unwritten); rejects `f0_floor < 1 Hz`, bad
-  `channels_in_octave`, NaN `allowed_range`, too-short input.
+  `channels_in_octave`, NaN `allowed_range`, too-short input. Degenerate
+  zero-crossing lengths (`y_length < 2`): counts forced to 0 and the
+  engine returns 0 (C++ runs empty loops → 0 intervals → all-unvoiced;
+  dio.cpp:357-393,424-434 — the 1-int heap underflow is not reproduced).
+  Same guard serves Harvest's candidate path.
 - CheapTrick rejects bad `fft_size` / non-finite `f0` (C++ would OOM/OOB).
-- StoneMask validates `fs`/`f0` finiteness and length agreement.
-- Synthesis validates `fs`/`frame_period_ms`, bounds `y_length`.
+  `fft_size` is additionally rejected when smaller than the unvoiced-
+  fallback window `2·round(1.5·fs/500)+1` (checked before the f0-finiteness
+  check); C++ heap-overflows there (cheaptrick.cpp:127).
+- StoneMask validates `fs`/`f0` finiteness and length agreement, rejects
+  `x_length > x.len()`, and returns an all-unvoiced `Ok` contour for
+  `x_length == 0` — a chosen convention (no samples → no pitch evidence),
+  not C++ behaviour (C++ reads `x[-1]`: pure UB).
+- Synthesis validates `fs`/`frame_period_ms`, bounds `y_length`, and
+  rejects an inter-pulse noise window larger than `fft_size`
+  (`NoiseExceedsFftSize`) instead of writing past the FFT buffer as C++
+  does (synthesis.cpp:22-25); the check is on `synthesis()` only — direct
+  internal-helper calls remain out of contract.
 - D4C LoveTrain: `power_spectrum` zero-initialized, `boundary2` clamped
   to `fft_size-1` (C++ reads uninitialized memory / OOB-writes for
   fs ≤ 15800 / ≤ 7900).

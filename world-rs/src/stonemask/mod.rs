@@ -21,6 +21,8 @@ pub enum StoneMaskError {
     MismatchedLengths,
     /// `f0_length` does not match the length of `f0` or `temporal_positions`.
     MismatchedF0Length,
+    /// `x_length` exceeds the length of the `x` slice.
+    InvalidXLength { x_length: usize, len: usize },
 }
 
 impl std::fmt::Display for StoneMaskError {
@@ -36,12 +38,23 @@ impl std::fmt::Display for StoneMaskError {
             StoneMaskError::MismatchedF0Length => {
                 write!(f, "f0_length does not match input lengths")
             }
+            StoneMaskError::InvalidXLength { x_length, len } => {
+                write!(f, "x_length {x_length} exceeds x length {len}")
+            }
         }
     }
 }
 
 impl std::error::Error for StoneMaskError {}
 
+/// Refine the F0 contour (StoneMask).
+///
+/// `x_length` is a *logical* prefix length of `x`; it must not exceed
+/// `x.len()`. The convention `x_length == 0` — including a physically
+/// non-empty `x` with a zero logical length — returns an all-unvoiced
+/// contour (`Ok` zeros): no samples means no pitch evidence. This is a
+/// chosen port convention, not a C++-derived result (C++ is undefined
+/// behaviour there); it matches DIO's degenerate-length handling.
 pub fn stone_mask(
     x: &[f64],
     x_length: usize,
@@ -59,8 +72,23 @@ pub fn stone_mask(
     if f0_length != f0.len() || f0_length != temporal_positions.len() {
         return Err(StoneMaskError::MismatchedF0Length);
     }
+    // FIX-01 / STONEMASK-03: x_length is a logical length; C++ reads
+    // x[index] with the index clamped into [0, x_length-1]
+    // (stonemask.cpp:68) — pure UB when x_length exceeds the buffer.
+    if x_length > x.len() {
+        return Err(StoneMaskError::InvalidXLength {
+            x_length,
+            len: x.len(),
+        });
+    }
     if f0.iter().any(|v| !v.is_finite()) {
         return Err(StoneMaskError::NonFiniteF0);
+    }
+    // Chosen convention (see fn docs): no samples -> no pitch evidence ->
+    // unvoiced. Placed after all validation so finiteness violations are
+    // never silenced. C++ (x[-1] reads) is UB here; nothing to reproduce.
+    if x_length == 0 {
+        return Ok(vec![0.0; f0_length]);
     }
     let mut refined = vec![0.0; f0_length];
     for i in 0..f0_length {
@@ -408,5 +436,35 @@ mod tests {
                 out[i]
             );
         }
+    }
+
+    // FIX-01 / STONEMASK-03: x_length contract.
+    #[test]
+    fn x_length_zero_returns_unvoiced() {
+        let out = stone_mask(&[], 0, 16000.0, &[0.0], &[100.0], 1).unwrap();
+        assert_eq!(out, vec![0.0]);
+        // Physically non-empty x with zero logical length: same convention.
+        let out = stone_mask(&[0.0; 4], 0, 16000.0, &[0.0], &[100.0], 1).unwrap();
+        assert_eq!(out, vec![0.0]);
+    }
+
+    #[test]
+    fn x_length_beyond_buffer_is_rejected() {
+        let err = stone_mask(&[0.0; 4], 8, 16000.0, &[0.0], &[100.0], 1);
+        assert!(matches!(
+            err,
+            Err(StoneMaskError::InvalidXLength {
+                x_length: 8,
+                len: 4
+            })
+        ));
+    }
+
+    #[test]
+    fn empty_x_with_nonfinite_f0_still_errors() {
+        // Precedence: finiteness violations are never silenced by the
+        // x_length == 0 convention.
+        let err = stone_mask(&[], 0, 16000.0, &[0.0], &[f64::NAN], 1);
+        assert!(matches!(err, Err(StoneMaskError::NonFiniteF0)));
     }
 }

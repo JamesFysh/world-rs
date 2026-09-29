@@ -953,6 +953,9 @@ pub enum SynthesisError {
     MismatchedAperiodicityBins { bins: usize, expected: usize },
     /// `y_length` is zero or unreasonably large.
     InvalidYLength { y_length: usize },
+    /// An inter-pulse noise window exceeds `fft_size` (see the guard in
+    /// [`synthesis`]).
+    NoiseExceedsFftSize { noise_size: usize, fft_size: usize },
 }
 
 impl std::fmt::Display for SynthesisError {
@@ -995,6 +998,13 @@ impl std::fmt::Display for SynthesisError {
             SynthesisError::InvalidYLength { y_length } => {
                 write!(f, "y_length is invalid or too large: {y_length}")
             }
+            SynthesisError::NoiseExceedsFftSize {
+                noise_size,
+                fft_size,
+            } => write!(
+                f,
+                "inter-pulse noise window {noise_size} exceeds fft_size {fft_size}"
+            ),
         }
     }
 }
@@ -1109,6 +1119,22 @@ pub fn synthesis(
     for i in 0..number_of_pulses {
         let noise_size =
             pulse_locations_index[(number_of_pulses - 1).min(i + 1)] - pulse_locations_index[i];
+
+        // FIX-01 / SYNTH-06: voiced->unvoiced transitions leave vuv snapped
+        // while the interpolated f0 dips, so the inter-pulse gap can exceed
+        // fft_size; get_noise_spectrum would write past the fft_size-sized
+        // waveform (C++ heap-overflow-writes, synthesis.cpp:22-25). A silent
+        // clamp is forbidden (it would invent non-C++ sample values).
+        // Contract note: this guards the public synthesis() only (the
+        // top-level no-panic promise, world-divergences.md) — direct
+        // pub(crate) helper callers can still pass noise_size > fft_size and
+        // panic; that is out of contract by design.
+        if noise_size > fft_size {
+            return Err(SynthesisError::NoiseExceedsFftSize {
+                noise_size,
+                fft_size,
+            });
+        }
 
         get_one_frame_segment(
             interpolated_vuv[pulse_locations_index[i]],

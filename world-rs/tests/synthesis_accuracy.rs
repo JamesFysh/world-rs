@@ -428,3 +428,40 @@ fn synthesis_parameter_fs() {
         }
     }
 }
+
+#[test]
+// FIX-01 / SYNTH-06: f0 = [87,87,0,0,0] at fs = 44100 / fft = 512 /
+// 20 ms frames. lowest_f0 = 44100/512 + 1 = 87.0 exactly, so 87.0 frames
+// stay voiced (87.0 < 87.0 is false) and the first pulse precedes the
+// unvoiced run; the interpolated f0 dips while vuv is still snapped, so
+// the first inter-pulse gap is ~518 > 512 samples. Do not perturb these
+// numbers: any change flips the contour all-unvoiced and the guard never
+// fires. Used to panic in get_noise_spectrum (bounds) / heap-overflow in
+// C++ (synthesis.cpp:22-25).
+fn synthesis_noise_window_over_fft_size_rejected() {
+    let f0 = vec![87.0, 87.0, 0.0, 0.0, 0.0];
+    let fft_size = 512usize;
+    let bins = fft_size / 2 + 1;
+    let spectrogram = vec![vec![1.0; bins]; 5];
+    let aperiodicity = vec![vec![0.5; bins]; 5];
+    let fs = 44100.0;
+    let frame_period_ms = 20.0;
+    let y_length = get_y_length(5, frame_period_ms, fs);
+    let err = synthesis(
+        &f0,
+        5,
+        &spectrogram,
+        &aperiodicity,
+        fft_size,
+        frame_period_ms,
+        fs,
+        y_length,
+    );
+    assert!(
+        matches!(
+            err,
+            Err(world_rs::synthesis::SynthesisError::NoiseExceedsFftSize { .. })
+        ),
+        "expected NoiseExceedsFftSize, got {err:?}"
+    );
+}

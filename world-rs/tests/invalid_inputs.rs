@@ -217,3 +217,67 @@ fn harvest_degenerate_sample_rate_skips_refinement() {
         "degenerate-rate frames should refine to unvoiced"
     );
 }
+
+#[test]
+// FIX-01 / DIO-01: speed 12 on an 8-sample waveform drives the
+// zero-crossing engine length to 0 (`1 + 8/12`); the engine used to
+// underflow `y_length - 1`. C++ (dio.cpp:357-393,424-434) practically
+// yields 0 intervals -> all-unvoiced contour.
+fn dio_degenerate_speed_no_panic() {
+    let mut opt = initialize_dio_option();
+    opt.frame_period = 1.0;
+    opt.speed = 12;
+    let res = dio(&[0.0; 8], 8000.0, &opt).expect("dio must not panic on degenerate speed");
+    assert_eq!(res.f0.len(), res.f0_length);
+    assert!(
+        res.f0.iter().all(|&v| v == 0.0),
+        "zero-crossing-free degenerate input should be all-unvoiced"
+    );
+}
+
+#[test]
+// FIX-01 / HARVEST-01: frame_period 0.1 ms on a 10-sample waveform drives
+// the shared zero-crossing pass length to 0 via the same dio engine.
+fn harvest_degenerate_frame_period_no_panic() {
+    let mut opt = initialize_harvest_option();
+    opt.frame_period = 0.1;
+    let res = harvest(&[0.0; 10], 96000.0, &opt)
+        .expect("harvest must not panic on degenerate frame period");
+    assert!(res.f0.iter().all(|&v| v == 0.0));
+}
+
+#[test]
+// FIX-01 / CHEAPTRICK-01: the unvoiced fallback (current_f0 = 500) needs
+// 2*round(1.5*48000/500)+1 = 289 window samples but the buffers are
+// fft_size = 256 long; used to panic in get_windowed_waveform.
+fn cheaptrick_fft_too_small_for_default_f0_rejected() {
+    let fs = 48000.0;
+    let mut opt = initialize_cheaptrick_option(fs);
+    opt.fft_size = 256;
+    let x = vec![0.0; 2048];
+    let tpos = vec![0.0, 0.005, 0.01];
+    let f0 = vec![0.0, 0.0, 0.0];
+    let err = cheaptrick(&x, fs, &tpos, &f0, &opt);
+    assert!(matches!(
+        err,
+        Err(world_rs::cheaptrick::CheapTrickError::InvalidFftSize { fft_size: 256 })
+    ));
+}
+
+#[test]
+// FIX-01 / CHEAPTRICK-01 regression pair: the same fft_size with a voiced
+// contour needs only 2*round(1.5*16000/200)+1 = 241 <= 256 window samples
+// and must still succeed (pins against over-strict validation).
+fn cheaptrick_voiced_window_within_fft_size_still_ok() {
+    let fs = 16000.0;
+    let mut opt = initialize_cheaptrick_option(fs);
+    opt.fft_size = 256;
+    let x: Vec<f64> = (0..4096)
+        .map(|i| (2.0 * std::f64::consts::PI * 200.0 * i as f64 / fs).sin())
+        .collect();
+    let tpos: Vec<f64> = (0..64).map(|i| i as f64 * 0.005).collect();
+    let f0 = vec![200.0; 64];
+    let sp = cheaptrick(&x, fs, &tpos, &f0, &opt).expect("voiced 241-sample window must pass");
+    assert_eq!(sp.len(), 64);
+    assert_eq!(sp[0].len(), 129);
+}

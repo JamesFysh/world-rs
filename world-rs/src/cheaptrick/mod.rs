@@ -546,6 +546,22 @@ pub fn cheaptrick(
             fft_size: option.fft_size,
         });
     }
+    // FIX-01 / CHEAPTRICK-01: unvoiced frames substitute current_f0 =
+    // K_DEFAULT_F0 (cheaptrick.cpp:218), which needs a
+    // `2 * matlab_round(1.5 * fs / K_DEFAULT_F0) + 1`-sample window inside
+    // the fft_size-sized `safe_index`/`window` buffers; C++ heap-overflows
+    // there (cheaptrick.cpp:127). `>` is exact (panic iff n > fft_size; tie
+    // example fs = 42500 / fft = 256 -> n = 257). All arithmetic in i64:
+    // `fs` is only known finite-positive here, and an `as i32` form would
+    // wrap (astronomic fs -> matlab_round saturates to i64::MAX -> as i32
+    // = -1 -> guard passes) or panic in debug (2 * hwl overflows i32).
+    // Precedence: this check runs before the NonFiniteF0 check — a
+    // small-fft rejection wins over a non-finite-f0 rejection.
+    if 2 * matlab_round(1.5 * fs / K_DEFAULT_F0) + 1 > option.fft_size as i64 {
+        return Err(CheapTrickError::InvalidFftSize {
+            fft_size: option.fft_size,
+        });
+    }
     if f0.iter().any(|v| !v.is_finite()) {
         return Err(CheapTrickError::NonFiniteF0);
     }
