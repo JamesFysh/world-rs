@@ -14,7 +14,7 @@ fn test_polyphase_stream_various_chunks() {
             let mut stream = PolyphaseStream::new(from, to).unwrap();
             let mut out = Vec::new();
             for chunk in x.chunks(chunk_size) {
-                out.extend(stream.write(chunk));
+                out.extend(stream.write(chunk).unwrap());
             }
             out.extend(stream.flush());
             assert_eq!(

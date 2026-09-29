@@ -13,7 +13,7 @@ fn test_polyphase_stream_matches_batch() {
     let mut stream = PolyphaseStream::new(from, to).unwrap();
     let mut out = Vec::new();
     for chunk in x.chunks(256) {
-        out.extend(stream.write(chunk));
+        out.extend(stream.write(chunk).unwrap());
     }
     out.extend(stream.flush());
     assert_eq!(batch.len(), out.len());

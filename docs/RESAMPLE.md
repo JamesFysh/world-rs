@@ -24,9 +24,17 @@ This is a port of the `audiojs/resample` `@audio/resample-polyphase` atom
 pub fn resample(x: &MonoSignal, from: u32, to: u32) -> Vec<f32>
 ```
 
-`MonoSignal` is `[f32]` (pass `&Vec<f32>` or any f32 slice). There is no options struct and no `Result`:
-`from == to` returns the input unchanged, and a zero rate returns an empty
-buffer. The output length is `round(x.len() * to / from)`.
+`MonoSignal` is `[f32]` (pass `&Vec<f32>` or any f32 slice). There is no options struct. The batch
+functions (`resample`, `resample_polyphase`) return `Vec<f32>` directly (no `Result`):
+`from == to` returns the input unchanged, a zero rate returns an empty
+buffer, and outputs longer than `MAX_RESAMPLE_LEN` (1e8 samples) return empty
+rather than attempting a multi-GB allocation. The output length is
+`round(x.len() * to / from)`.
+
+The stateful `PolyphaseStream` API is fallible instead: `new()` returns
+`Result` (rejecting zero and oversize rates), and `write()` returns
+`Result<Vec<f32>, ResampleError>`, rejecting with `StreamTooLong` when the
+cumulative input or the projected output would pass `MAX_RESAMPLE_LEN`.
 
 ## Cookbook
 

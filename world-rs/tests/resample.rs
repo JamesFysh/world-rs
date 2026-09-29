@@ -19,7 +19,7 @@
 use world_rs::resample::{resample, resample_polyphase, BETA, D, TAPS};
 
 /// Identity case (`from == to`): the input is returned unchanged
-/// (`polyphase.js:50,58`), distinct from the zero-rate panic path.
+/// (`polyphase.js:50,58`), distinct from the zero-rate empty-return path.
 #[test]
 fn resample_identity_returns_input_unchanged() {
     let x = vec![0.25f32, -0.5, 1.0, 0.0, -0.75];
@@ -28,7 +28,7 @@ fn resample_identity_returns_input_unchanged() {
 
 /// Zero-rate contract (PHASE4-1): a zero `from` rate returns empty.
 #[test]
-fn resample_zero_from_panics() {
+fn resample_zero_from_returns_empty() {
     let x = vec![1.0f32, 2.0];
     let out = resample_polyphase(&x, 0, 16000);
     assert!(out.is_empty());
@@ -36,7 +36,7 @@ fn resample_zero_from_panics() {
 
 /// Zero-rate contract (PHASE4-1): a zero `to` rate returns empty.
 #[test]
-fn resample_zero_to_panics() {
+fn resample_zero_to_returns_empty() {
     let x = vec![1.0f32, 2.0];
     let out = resample_polyphase(&x, 16000, 0);
     assert!(out.is_empty());
@@ -226,7 +226,7 @@ fn resample_48k_to_16k_1_over_3() {
 /// Zero-rate contract through the public `resample` wrapper (PHASE4-6): a zero
 /// `from` rate returns empty.
 #[test]
-fn resample_wrapper_zero_from_panics() {
+fn resample_wrapper_zero_from_returns_empty() {
     let x = vec![1.0f32, 2.0];
     let out = resample(&x, 0, 16000);
     assert!(out.is_empty());
@@ -235,7 +235,7 @@ fn resample_wrapper_zero_from_panics() {
 /// Zero-rate contract through the public `resample` wrapper (PHASE4-6): a zero
 /// `to` rate returns empty.
 #[test]
-fn resample_wrapper_zero_to_panics() {
+fn resample_wrapper_zero_to_returns_empty() {
     let x = vec![1.0f32, 2.0];
     let out = resample(&x, 16000, 0);
     assert!(out.is_empty());

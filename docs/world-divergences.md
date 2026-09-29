@@ -49,8 +49,11 @@ C++, the port follows C++. All deviations below are intentional and locked.
   + V/U pattern match, SP correlation > 0.99, PSNR > 40 dB.
 - c2c conjugation convention and unnormalized inverses reproduced exactly;
   explicit `÷ fft_size` at call sites.
-- Resample output-length `round(n·to/from)` vs `round(n·L/M)`: proven
-  unreachable divergence for real audio (fuzz to n=1e7, incl. 160/147).
+- Resample output-length `round(n·to/from)` vs `round(n·L/M)`: spaced
+  formula-agreement sweep of 1..=1e6 + 1e7 spots (length agreement only,
+  incl. 160/147), no output-equivalence fuzz. Length-guard asymmetry is
+  intentional: batch returns empty past 1e8, `PolyphaseStream::write`
+  returns `Err(StreamTooLong)`, wasm returns `Err(JsValue)`.
 - Unvoiced-noise synthesis on silence fixtures: bounded non-zero max-abs
   (≈4.9e-2, PSNR ≈ 53 dB; gate PSNR ≥ 35 dB, max-abs ≤ 0.1) from
   floating-point pulse-boundary shifts — inherent to Route A tolerance.

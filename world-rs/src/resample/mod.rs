@@ -1,7 +1,7 @@
 //! Polyphase sample-rate conversion (port of the `audiojs/resample`
 //! `@audio/resample-polyphase` atom
-//! (https://github.com/audiojs/resample, vendored in vocoder at
-//! ext_src/resample/, not shipped here)).
+//! (https://github.com/audiojs/resample, vendored in-repo at
+//! `ext_src/resample/packages/resample-polyphase/polyphase.js`)).
 //!
 //! Converts a mono PCM signal between two positive integer sample rates using
 //! a fixed 32-tap Kaiser-windowed (β = 8.6) polyphase FIR. The rational rate
@@ -12,51 +12,26 @@
 //! samples.
 //!
 //! This is a custom Rust implementation: `World/Resample.h/cpp` does not exist
-//! in mmorise/World, so there is no C++ reference to port (locked decisions,
-//! `docs/impl/support/WORLD-decisions.md` "Resample module placement" and
-//! "Resample rate argument"). The algorithmic reference is the JS polyphase
-//! atom; the port must match it bit-for-bit (no `dasp_interpolate`).
+//! in mmorise/World, so there is no C++ reference to port (placement and
+//! rate-set decisions are recorded in `docs/resample-placement.md`). The
+//! algorithmic reference is the JS polyphase atom; the port must match it
+//! bit-for-bit (no `dasp_interpolate`).
 //!
 //! # Precision
 //!
 //! The prototype is designed in f64 and the phase coefficients are stored as
 //! f32 (matching the JS `Float32Array`); the polyphase accumulation is f64 and
 //! the I/O is f32 (the WASM boundary). Core WORLD math is f64; the f32
-//! resample boundary is a documented deviation (`WORLD-spec.md` "Resample",
-//! `WORLD-decisions.md` "Precision: f64 throughout for v1").
+//! resample boundary is a documented deviation (see
+//! `docs/precision-contract.md`).
 //!
 //! # Rate contract
 //!
-//! Both rates are positive `u32`. A zero rate is rejected by **panicking**
-//! (the Rust equivalent of the JS `RangeError` at `polyphase.js:47`); the
-//! identity case `from == to` returns the input unchanged.
-//!
-//! # Phase breakdown
-//!
-//! - Phase 4-1: module scaffolding, buffer type, the
-//!   `resample_polyphase` signature, the `TAPS`/`BETA` constants, and the
-//!   zero-rate panic + identity behaviour. The polyphase body is stubbed.
-//! - Phase 4-2: resampling constants and helper utilities — the `gcd`
-//!   ratio-reduction helper and the `D` group-delay constant.
-//! - Phase 4-3: Kaiser-windowed sinc prototype design and phase
-//!   decomposition — the `i0` Bessel series, the `kaiser` window, the f64
-//!   `prototype`, the f32 `design` phase decomposition, and the process-global
-//!   `design_cached` prototype cache.
-//! - Phase 4-4: upsampling with anti-aliasing — the crate-private
-//!   `run` polyphase loop (TAPS-length zero-fill history, group-delay
-//!   compensation `D`, f64 accumulation / f32 I/O) and the batch
-//!   `resample_polyphase` (write + flush, truncated to `round(n·to/from)`).
-//! - Phase 4-5: downsampling with anti-aliasing.
-//! - Phase 4-6 (this): arbitrary rational rate conversion wrapper — the public
-//!   `resample` entry point that reduces the rate `to/from` by its gcd to
-//!   `L/M`, reuses the cached precomputed polyphase taps, and delegates to the
-//!   PHASE4-4/5 polyphase streaming (`resample_polyphase`).
-//! - Phase 4-7: unit tests for 16k↔48k conversion.
-//! - Phase 4-8: edge-case tests and accuracy validation vs the JS reference.
-//! - Phase 4-9: performance benchmarks and WORLD pipeline integration.
-//!
-//! See `docs/impl/support/PHASE4.md` and `docs/impl/support/WORLD-spec.md`
-//! ("Resample").
+//! Both rates are positive `u32`. A zero rate is rejected per entry point:
+//! the batch functions ([`resample_polyphase`], [`resample`]) return an
+//! EMPTY buffer (the JS reference throws `RangeError` at `polyphase.js:47`),
+//! while [`PolyphaseStream::new`] returns `Err(ResampleError::ZeroRate)`.
+//! The identity case `from == to` returns the input unchanged.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -77,9 +52,11 @@ pub const BETA: f64 = 8.6;
 /// centre.
 pub const D: usize = TAPS / 2;
 
-/// Maximum batch output length in samples. `resample_polyphase` returns an
-/// empty buffer instead of allocating beyond this (matches the `y_length ≤
-/// 1e8` synthesis cap).
+/// Maximum output length in samples (matches the `y_length ≤ 1e8`
+/// synthesis cap). Batch `resample_polyphase` returns an empty buffer
+/// instead of allocating beyond this; `PolyphaseStream::write` returns
+/// [`ResampleError::StreamTooLong`] when cumulative input or projected
+/// output would pass it.
 pub const MAX_RESAMPLE_LEN: usize = 100_000_000;
 
 /// Error type for resampling operations.
@@ -87,6 +64,36 @@ pub const MAX_RESAMPLE_LEN: usize = 100_000_000;
 pub enum ResampleError {
     ZeroRate,
     TooLargeRate,
+    /// [`PolyphaseStream::write`] would pass [`MAX_RESAMPLE_LEN`] (1e8
+    /// samples) on either axis. `consumed` is the cumulative input seen by
+    /// the stream when the rejection fired; the offending chunk is NOT
+    /// consumed (stream state is unchanged).
+    ///
+    /// Checked in order: the cumulative-input axis first
+    /// (`consumed.checked_add(input.len())`), then the projected-output
+    /// axis (`out_idx + input.len()·l/m`, mirroring the batch
+    /// output-length gate — without it a 1e6:1 upsampling stream is
+    /// unbounded, as input caps bound the wrong axis), so `avail` never
+    /// transiently exceeds the cap inside an accepted call.
+    ///
+    /// `flush()` stays infallible but has three quirks: (a) each effective
+    /// flush advances `consumed` by `TAPS` (32) with no cap check — a
+    /// bounded overshoot of ≈ `TAPS + D` past the cap, after which the
+    /// next `write()` (even an empty one) errors: a terminal state for
+    /// writes; (b) `flush()` advances `out_idx` through the same widened
+    /// (u64) loop as `write()`, so tail emission is overflow-safe too;
+    /// (c) the identity fast paths (`l == m == 1` in both `write()` and
+    /// `flush()`) never touch the counters — unbounded identity streaming
+    /// stays infallible and overflow-safe by construction.
+    ///
+    /// Rejections are intentionally asymmetric across surfaces: batch
+    /// `resample`/`resample_polyphase` returns an empty buffer,
+    /// `PolyphaseStream` returns `Err(ResampleError)`, and the wasm
+    /// binding returns `Err(JsValue)` for a zero rate (batch-style empty
+    /// for the other conditions).
+    StreamTooLong {
+        consumed: usize,
+    },
 }
 
 impl std::fmt::Display for ResampleError {
@@ -94,6 +101,10 @@ impl std::fmt::Display for ResampleError {
         match self {
             ResampleError::ZeroRate => write!(f, "sample rate must be > 0"),
             ResampleError::TooLargeRate => write!(f, "sample rate ratio too large"),
+            ResampleError::StreamTooLong { consumed } => write!(
+                f,
+                "stream would exceed MAX_RESAMPLE_LEN ({MAX_RESAMPLE_LEN}) at consumed = {consumed}"
+            ),
         }
     }
 }
@@ -152,6 +163,8 @@ pub(crate) type Phases = Vec<[f32; TAPS]>;
 /// system gain, so no normalization is applied (the per-phase DC gain is
 /// ≈ 1.0 — 0.999993/0.999967 for 16k↔48k — not exactly 1.0).
 pub(crate) fn prototype(l: usize, m: usize) -> Vec<f64> {
+    // `TAPS * l` stays ≤ 3.2e7 (TAPS = 32, `l ≤ 1e6` by the rate guards) —
+    // exact in usize on every target, no widening needed (RESAMPLE-03).
     let n = TAPS * l;
     let c = (n - 1) as f64 / 2.0;
     let fc = 1.0f64.min(l as f64 / m as f64) / l as f64;
@@ -178,6 +191,8 @@ pub(crate) fn design(l: usize, m: usize) -> Phases {
         .map(|p| {
             let mut h = [0.0f32; TAPS];
             for (k, tap) in h.iter_mut().enumerate() {
+                // `k * l + p` ≤ 3.2e7 (`l ≤ 1e6` rate guard) — exact in
+                // usize on every target (RESAMPLE-03).
                 *tap = proto[k * l + p] as f32;
             }
             h
@@ -208,7 +223,9 @@ fn lock_phase_cache<'a>() -> MutexGuard<'a, PhaseCache> {
 pub(crate) fn design_cached(l: usize, m: usize) -> Arc<Phases> {
     let mut cache = lock_phase_cache();
     if cache.len() > 1000 {
-        // Evict oldest entries to bound memory
+        // Evict arbitrary entries (HashMap iteration order is not an age
+        // order — there is no "oldest") to bound the cache at ~1000 rate
+        // pairs.
         let keys: Vec<_> = cache.keys().cloned().collect();
         for k in keys.into_iter().take(100) {
             cache.remove(&k);
@@ -250,25 +267,42 @@ pub(crate) fn design_cached(l: usize, m: usize) -> Arc<Phases> {
 #[allow(clippy::too_many_arguments)]
 fn run(
     data: &[f32],
-    consumed: &mut usize,
-    avail: usize,
-    out_idx: &mut usize,
+    consumed: &mut u64,
+    avail: u64,
+    out_idx: &mut u64,
     l: usize,
     m: usize,
     phases: &Phases,
     hist: &mut [f32; TAPS],
 ) -> Vec<f32> {
     let data_len = data.len();
-    let cap = if avail > D {
-        ((avail - D) * l / m + 1).saturating_sub(*out_idx)
+    // Capacity estimate in u64, saturated before `as usize`: a degenerate
+    // ratio (e.g. `avail=1e8, l=1e6, m=1` → cap ≈ 1e14) would wrap small on
+    // 32-bit and attempt ~400 GB on 64-bit. `with_capacity` is a hint only
+    // (RESAMPLE-03).
+    let raw_u64: u64 = if avail > D as u64 {
+        (avail - D as u64) * l as u64 / m as u64 + 1
     } else {
         0
     };
+    let cap = raw_u64.saturating_sub(*out_idx).min(isize::MAX as u64) as usize;
     let mut out = Vec::with_capacity(cap);
-    while *out_idx * m / l + D < avail {
-        let up = *out_idx * m;
-        let base = up / l + D;
-        let h = &phases[up % l];
+    // Every index product computes in u64 (both operands widened): on
+    // wasm32 `out_idx·m` wraps once `n_out·m > u32::MAX` (e.g. l=147/m=160
+    // at ~2.68e7 outputs), silently corrupting phase/termination in release
+    // (RESAMPLE-03).
+    while *out_idx * m as u64 / l as u64 + (D as u64) < avail {
+        let up = *out_idx * m as u64;
+        // Phase `(up % l) as usize` is exact (`up % l < l ≤ 1e6` by the rate
+        // guards). Base `(up / l) as usize + D` is exact while `base < avail`;
+        // on 32-bit the batch `avail = x.len()` fits by address space — the
+        // only non-cap bound in the system (RESAMPLE-03).
+        let base = (up / l as u64) as usize + D;
+        let h = &phases[(up % l as u64) as usize];
+        // Signed by design: `base` and `consumed` are bounded by capped
+        // magnitudes (`consumed ≤ MAX_RESAMPLE_LEN` + bounded flush
+        // overshoot, `|base − consumed| ≤ data.len() + TAPS + D`, all
+        // ≪ isize::MAX), so the casts are exact (RESAMPLE-03).
         let base_rel = base as isize - *consumed as isize;
         let mut sum = 0.0f64;
         for (k, &hk) in h.iter().enumerate() {
@@ -302,7 +336,7 @@ fn run(
         hist.copy_within(n.., 0);
         hist[TAPS - n..].copy_from_slice(data);
     }
-    *consumed += data_len;
+    *consumed += data_len as u64;
     out
 }
 
@@ -312,8 +346,8 @@ pub struct PolyphaseStream {
     m: usize,
     phases: Arc<Phases>,
     hist: [f32; TAPS],
-    consumed: usize,
-    out_idx: usize,
+    consumed: u64,
+    out_idx: u64,
 }
 
 impl PolyphaseStream {
@@ -351,12 +385,41 @@ impl PolyphaseStream {
     }
 
     /// Process an input chunk and return the resampled output for that chunk.
-    pub fn write(&mut self, input: &[f32]) -> Vec<f32> {
+    ///
+    /// Fails with [`ResampleError::StreamTooLong`] when the cumulative input
+    /// (`consumed + input.len()`, checked first via `checked_add`, so `avail`
+    /// never transiently exceeds the cap inside an accepted call) or the
+    /// projected output (`out_idx + input.len()·l/m`, mirroring the batch
+    /// output-length gate — without it a 1e6:1 upsampling stream is
+    /// unbounded, as input caps bound the wrong axis) would pass
+    /// [`MAX_RESAMPLE_LEN`]. The offending chunk is NOT consumed (stream
+    /// state is unchanged).
+    pub fn write(&mut self, input: &[f32]) -> Result<Vec<f32>, ResampleError> {
         if self.l == 1 && self.m == 1 {
-            return input.to_vec();
+            return Ok(input.to_vec());
         }
-        let avail = self.consumed + input.len();
-        run(
+        let len = input.len() as u64;
+        // Input axis first.
+        let avail = match self.consumed.checked_add(len) {
+            Some(n) if n <= MAX_RESAMPLE_LEN as u64 => n,
+            _ => {
+                return Err(ResampleError::StreamTooLong {
+                    // Exact: `consumed` is at most the cap plus bounded flush
+                    // overshoot (≪ usize::MAX on every target).
+                    consumed: self.consumed as usize,
+                });
+            }
+        };
+        // Output axis. Saturating: any overflow rejects rather than wraps.
+        let projected = self
+            .out_idx
+            .saturating_add(len.saturating_mul(self.l as u64) / self.m as u64);
+        if projected > MAX_RESAMPLE_LEN as u64 {
+            return Err(ResampleError::StreamTooLong {
+                consumed: self.consumed as usize,
+            });
+        }
+        Ok(run(
             input,
             &mut self.consumed,
             avail,
@@ -365,22 +428,30 @@ impl PolyphaseStream {
             self.m,
             &self.phases,
             &mut self.hist,
-        )
+        ))
     }
 
     /// Flush remaining samples from the internal history and return the tail.
+    ///
+    /// Stays infallible; see [`ResampleError::StreamTooLong`] for the three
+    /// quirks (uncapped `consumed` overshoot → terminal write state, widened
+    /// `out_idx` loop, identity-path exemption).
     pub fn flush(&mut self) -> Vec<f32> {
         if self.l == 1 && self.m == 1 {
             return Vec::new();
         }
+        // f64 `expected_len` is exact (`consumed ≤ 1e8` + bounded flush
+        // overshoot, products ≤ 1e14 < 2⁵³) — no widening needed (RESAMPLE-03).
         let expected_len =
             ((self.consumed as f64) * (self.l as f64 / self.m as f64)).round() as usize;
-        let remaining = expected_len.saturating_sub(self.out_idx);
+        let remaining = (expected_len as u64).saturating_sub(self.out_idx);
         if remaining == 0 {
             return Vec::new();
         }
         let pad = [0.0f32; TAPS];
-        let flush_avail = self.consumed + TAPS + D;
+        // `flush_avail = consumed+TAPS+D` wraps only at u64::MAX,
+        // unreachable given allocation limits (RESAMPLE-03).
+        let flush_avail = self.consumed + TAPS as u64 + D as u64;
         let out_full = run(
             &pad,
             &mut self.consumed,
@@ -391,7 +462,10 @@ impl PolyphaseStream {
             &self.phases,
             &mut self.hist,
         );
-        out_full.into_iter().take(remaining).collect()
+        out_full
+            .into_iter()
+            .take(remaining.min(usize::MAX as u64) as usize)
+            .collect()
     }
 }
 
@@ -419,9 +493,9 @@ impl PolyphaseStream {
 /// `write` over the whole input followed by a `flush` that pads `TAPS` zero
 /// samples and drains the group-delay tail, the two parts concatenated and
 /// truncated to `round(n·to/from)`. The rational rate `to/from` is reduced by
-/// its gcd to `L/M`; the phase bank is the cached PHASE4-3 design. A stateful
-/// `stream()` API is a possible future extension (PHASE4-4 note) but is not
-/// required for the batch v1 pipeline.
+/// its gcd to `L/M`; the phase bank is the cached PHASE4-3 design. The
+/// stateful [`PolyphaseStream`] API ships alongside batch for chunked and
+/// streaming use; both share the `run` loop (batch = one `write` + `flush`).
 pub fn resample_polyphase(x: &MonoSignal, from: u32, to: u32) -> Vec<f32> {
     if from == 0 || to == 0 {
         return Vec::new();
@@ -445,15 +519,15 @@ pub fn resample_polyphase(x: &MonoSignal, from: u32, to: u32) -> Vec<f32> {
     }
     let phases = design_cached(l, m);
 
-    let mut consumed = 0usize;
-    let mut out_idx = 0usize;
+    let mut consumed = 0u64;
+    let mut out_idx = 0u64;
     let mut hist = [0.0f32; TAPS];
 
     // write: the whole input is one chunk; avail = consumed + x.len() = x.len().
     let a = run(
         x,
         &mut consumed,
-        x.len(),
+        x.len() as u64,
         &mut out_idx,
         l,
         m,
@@ -463,9 +537,10 @@ pub fn resample_polyphase(x: &MonoSignal, from: u32, to: u32) -> Vec<f32> {
 
     // flush: pad TAPS zero samples; avail = consumed + TAPS + D (the + D lets
     // the loop reach the group-delay tail, whose out-of-range reads `run`
-    // zeroes and which is truncated below).
+    // zeroes and which is truncated below). The sum wraps only at u64::MAX,
+    // unreachable given allocation limits (RESAMPLE-03).
     let pad = [0.0f32; TAPS];
-    let flush_avail = consumed + TAPS + D;
+    let flush_avail = consumed + TAPS as u64 + D as u64;
     let b = run(
         &pad,
         &mut consumed,
@@ -534,9 +609,9 @@ mod tests {
         assert_eq!(out, x);
     }
 
-    /// Zero-rate contract (PHASE4-1): a zero `from` rate panics with the
-    /// descriptive message (the Rust equivalent of the JS `RangeError` at
-    /// `polyphase.js:47`).
+    /// Zero-rate contract (PHASE4-1): a zero `from` rate returns an empty
+    /// buffer (the JS reference throws `RangeError` at `polyphase.js:47`;
+    /// the Rust batch port returns empty instead of panicking).
     #[test]
     fn test_resample_zero_from_returns_empty() {
         let x = vec![1.0f32, 2.0];
@@ -550,6 +625,115 @@ mod tests {
         let x = vec![1.0f32, 2.0];
         let out = resample_polyphase(&x, 16000, 0);
         assert!(out.is_empty());
+    }
+
+    /// Overflow boundary (RESAMPLE-03): with l=147/m=160 the product
+    /// `out_idx·m` passes `u32::MAX` at `out_idx = 26_843_546`
+    /// (`up = 4_294_967_360 = u32::MAX + 65`, `up % 147 = 5`). The indices
+    /// are positioned, not iterated to — exactly one loop iteration runs
+    /// (never loop 2.7e7 times).
+    #[test]
+    fn test_run_overflow_boundary_u64_safe() {
+        let l = 147usize;
+        let m = 160usize;
+        let phases = design(l, m);
+        let out_idx0: u64 = 26_843_546;
+        let up: u64 = out_idx0 * m as u64;
+        assert_eq!(up, 4_294_967_360);
+        // (a) Platform-independent pin of the overflow existence: pre-fix
+        // `usize` arithmetic on 32-bit wraps `up` to `up mod 2³²` (= 64).
+        let wrapped = up as u32 as u64;
+        assert_ne!(wrapped, up);
+        assert_eq!(wrapped, 64);
+        assert_eq!(up % l as u64, 5);
+        // (b) Functional single-iteration assertion: `avail` admits exactly
+        // one output, and the 64-sample data covers every tap read (`D`
+        // read from the const, never hardcoded).
+        let avail: u64 = up / l as u64 + D as u64 + 1;
+        let data = vec![0.5f32; 64];
+        let mut consumed: u64 = avail - data.len() as u64;
+        let mut out_idx = out_idx0;
+        let mut hist = [0.0f32; TAPS];
+        let out = run(
+            &data,
+            &mut consumed,
+            avail,
+            &mut out_idx,
+            l,
+            m,
+            &phases,
+            &mut hist,
+        );
+        assert_eq!(out.len(), 1);
+        // Every tap reads `data` (`base − consumed = 63`, minus `k < TAPS`),
+        // so the output is 0.5·Σ phase[5], accumulated in loop order exactly
+        // as `run` does it (bit-identical by construction).
+        let expected = phases[5].iter().map(|&t| t as f64 * 0.5f64).sum::<f64>() as f32;
+        assert_eq!(out[0].to_bits(), expected.to_bits());
+    }
+
+    /// Stream input-axis cap (RESAMPLE-03): cumulative `consumed` past
+    /// `MAX_RESAMPLE_LEN` rejects with `StreamTooLong` and leaves the stream
+    /// state unchanged. A 1_000_000:1 downsampling stream moves 1e8 inputs
+    /// with ~100 outputs, keeping the test fast.
+    #[test]
+    fn test_stream_write_input_axis_cap() {
+        let mut s = PolyphaseStream::new(1_000_000, 1).unwrap();
+        let chunk = vec![0.0f32; 1_000_000];
+        for _ in 0..99 {
+            s.write(&chunk).unwrap();
+        }
+        assert_eq!(s.consumed, 99_000_000);
+        // 99M + 2M > 1e8 → Err; the offending chunk is NOT consumed.
+        let big = vec![0.0f32; 2_000_000];
+        let err = s.write(&big).unwrap_err();
+        assert_eq!(
+            err,
+            ResampleError::StreamTooLong {
+                consumed: 99_000_000
+            }
+        );
+        assert_eq!(s.consumed, 99_000_000);
+        // A fitting chunk still succeeds.
+        s.write(&chunk).unwrap();
+        assert_eq!(s.consumed, 100_000_000);
+    }
+
+    /// Stream output-axis cap (RESAMPLE-03): the projected output
+    /// `out_idx + len·l/m` past `MAX_RESAMPLE_LEN` rejects even when the
+    /// input axis fits (100_001 inputs at 1000:1 project 100_001_000
+    /// outputs). The check fires before the loop, so no output is computed.
+    #[test]
+    fn test_stream_write_output_axis_cap() {
+        let mut s = PolyphaseStream::new(1000, 1_000_000).unwrap();
+        // Small writes fit both axes (10 inputs need no output yet: the
+        // group-delay guard holds the loop shut until `avail > D`).
+        assert!(s.write(&[0.0f32; 10]).unwrap().is_empty());
+        assert_eq!(s.consumed, 10);
+        assert_eq!(s.out_idx, 0);
+        // Output-axis breach → Err; state unchanged.
+        let probe = vec![0.0f32; 100_001];
+        let err = s.write(&probe).unwrap_err();
+        assert_eq!(err, ResampleError::StreamTooLong { consumed: 10 });
+        assert_eq!(s.consumed, 10);
+        assert_eq!(s.out_idx, 0);
+    }
+
+    /// Stream identity-path exemption (RESAMPLE-03): the `l == m == 1` fast
+    /// paths never touch the counters, so unbounded identity streaming stays
+    /// `Ok` far past `MAX_RESAMPLE_LEN`.
+    #[test]
+    fn test_stream_write_identity_exempt_from_cap() {
+        let mut s = PolyphaseStream::new(16000, 16000).unwrap();
+        let chunk = vec![0.5f32; 1_000_000];
+        let mut total = 0usize;
+        for _ in 0..150 {
+            let out = s.write(&chunk).unwrap();
+            assert_eq!(out, chunk);
+            total += out.len();
+        }
+        assert_eq!(total, 150_000_000);
+        assert!(s.flush().is_empty());
     }
 
     /// Output length is `round(n * to / from)` (`polyphase.js:98`) for both the
