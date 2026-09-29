@@ -27,6 +27,33 @@ fn dio_huge_channels_in_octave_no_panic() {
 }
 
 #[test]
+// FIX-02 / DIO-02 bounding gap: `f0_ceil / f0_floor` overflowing to infinity
+// saturates the band-count cast to `usize::MAX`; the old `1 + cast` wrapped to
+// 0 (debug: overflow panic), bypassing `TooManyFrames`, and the wrapped plan
+// then indexed `boundary_f0_list[0]` on an empty list. The budget product uses
+// `f0_length.max(1)` so even a zero-frame plan (`frame_period` subnormal) is
+// rejected instead of allocating `vec![..; usize::MAX]`.
+fn dio_band_count_ratio_overflow_rejected_no_panic() {
+    let mut opt = initialize_dio_option();
+    opt.f0_floor = 1e-6;
+    opt.f0_ceil = f64::MAX;
+    let res = dio(&[0.0; 1], 10.0, &opt);
+    assert!(
+        matches!(res, Err(world_rs::dio::DioError::TooManyFrames { .. })),
+        "saturated band count must be rejected, got {res:?}"
+    );
+    let opt2 = world_rs::dio::DioOption {
+        frame_period: f64::MIN_POSITIVE,
+        ..opt
+    };
+    let res2 = dio(&[0.0; 1], 10.0, &opt2);
+    assert!(
+        matches!(res2, Err(world_rs::dio::DioError::TooManyFrames { .. })),
+        "saturated band count with a zero-frame plan must be rejected, got {res2:?}"
+    );
+}
+
+#[test]
 fn dio_small_waveform_speed_gt_one_no_panic() {
     let x = vec![0.0; 8];
     let mut opt = initialize_dio_option();
@@ -207,6 +234,13 @@ fn harvest_degenerate_sample_rate_skips_refinement() {
     // Review finding: `harvest()` has no `fs` upper bound, so `fs ≈ 1e8`
     // planned ~160MB time vecs plus a 2^26 FFT per refine frame. The
     // per-frame budget must bail to unvoiced instead.
+    //
+    // FRAGILE (FIX-02 / HARVEST-03): this plan sits EXACTLY on the refine FFT
+    // cap boundary for the new up-front precheck — defaults f0_floor = 71 →
+    // conservative divisor 63.9 → hwl ≈ 195.6k (< 1e7), base ≈ 391k (< 1e6),
+    // exponent = 2 + floor(log2(391240)) = 20, fft = 2^20 = MAX_REFINE_FFT
+    // exactly; the strict `>` keeps it Ok. A future margin tweak (e.g. on the
+    // 0.9 divisor) could flip it to Err. Flagged, not changed.
     let x = vec![0.1; 500_000];
     let mut opt = initialize_harvest_option();
     opt.frame_period = 5.0;
@@ -215,6 +249,50 @@ fn harvest_degenerate_sample_rate_skips_refinement() {
     assert!(
         r.f0.iter().all(|&v| v == 0.0),
         "degenerate-rate frames should refine to unvoiced"
+    );
+}
+
+#[test]
+// FIX-02 / HARVEST-03: accepted options that are certain to hit the
+// per-frame refine caps must fail loudly instead of silently zeroing every
+// candidate. Pinned plan (frames are FEW by design — `get_samples_for_harvest`
+// returns n+1 with n = 1000·x/fs/fp; do not enlarge x): speed =
+// clamp(round(1e8/8000)) = 12, actual_fs ≈ 8.33e6, conservative divisor
+// 0.9·20 = 18 → hwl ≈ 6.94e5, base ≈ 1.39M > MAX_REFINE_BASE_TIME = 1e6
+// (exponent 22 → fft 2^22 > 2^20 rejects independently). The frame plan
+// itself (width 161 × 2 frames = 322 cells) is far below TooManyFrames, so
+// the refine-budget check is what fires.
+fn harvest_refine_budget_exceeded_rejected() {
+    let x = vec![0.0; 500_000];
+    let mut opt = initialize_harvest_option();
+    opt.f0_floor = 20.0;
+    opt.f0_ceil = 800.0;
+    opt.frame_period = 5.0;
+    let res = harvest(&x, 1e8, &opt);
+    assert!(
+        matches!(
+            res,
+            Err(world_rs::harvest::HarvestError::ExceedsRefineBudget { .. })
+        ),
+        "harvest should reject over-budget refine plans, got {res:?}"
+    );
+}
+
+#[test]
+// FIX-02 / HARVEST-03 regression against over-strict rejection: the same
+// shape just under the caps must still run. speed 12, actual_fs ≈ 8.33e5,
+// divisor 0.9·70 = 63 → hwl ≈ 1.98e4, base ≈ 3.97e4 < 1e6, exponent 17,
+// fft 131072 < 2^20; frame plan width 105 × 2 = 210 cells.
+fn harvest_refine_budget_just_under_still_ok() {
+    let x = vec![0.0; 50_000];
+    let mut opt = initialize_harvest_option();
+    opt.f0_floor = 70.0;
+    opt.f0_ceil = 800.0;
+    opt.frame_period = 5.0;
+    let res = harvest(&x, 1e7, &opt);
+    assert!(
+        res.is_ok(),
+        "just-under-budget plan must be accepted, got {res:?}"
     );
 }
 

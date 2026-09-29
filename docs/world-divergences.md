@@ -25,6 +25,14 @@ C++, the port follows C++. All deviations below are intentional and locked.
   `x_length > x.len()`, and returns an all-unvoiced `Ok` contour for
   `x_length == 0` — a chosen convention (no samples → no pitch evidence),
   not C++ behaviour (C++ reads `x[-1]`: pure UB).
+- Harvest refine budget: the per-frame caps in `get_refined_f0`
+  (half-window `1e7`, FFT exponent `[0, 30]`, `MAX_REFINE_BASE_TIME` = 1e6,
+  `MAX_REFINE_FFT` = 2^20) used to silently zero candidates past the caps
+  (C++ `GetRefinedF0` has no caps); `harvest()` now rejects such plans up
+  front with `HarvestError::ExceedsRefineBudget`, computed conservatively at
+  the post-decimation `actual_fs` with divisor `0.9 · f0_floor` (over-rejects
+  only a thin band of C++-computable inputs near the caps — the safe
+  direction); the per-frame bails remain as unreachable backstops.
 - Synthesis validates `fs`/`frame_period_ms`, bounds `y_length`, and
   rejects an inter-pulse noise window larger than `fft_size`
   (`NoiseExceedsFftSize`) instead of writing past the FFT buffer as C++

@@ -7,6 +7,14 @@ use crate::constants::{K_CEIL_F0, K_FLOOR_F0};
 const MAX_HARVEST_CELLS: u64 = 64_000_000;
 const MAX_HARVEST_FRAMES: usize = 8_000_000;
 
+/// Worst-case refine-stage caps for the up-front `ExceedsRefineBudget`
+/// precheck. Mirrors `refine::MAX_REFINE_BASE_TIME` / `refine::MAX_REFINE_FFT`
+/// (refine.rs:16-17, unchanged); the values must stay in sync — the per-frame
+/// bails in `refine::get_refined_f0` remain the enforcement point for direct
+/// internal callers.
+const MAX_REFINE_BASE_TIME: usize = 1_000_000;
+const MAX_REFINE_FFT: usize = 1 << 20;
+
 mod candidates;
 mod general;
 mod postprocess;
@@ -46,6 +54,16 @@ pub enum HarvestError {
         width: usize,
         frames: usize,
     },
+    /// The worst-case refine-stage plan exceeds the per-frame refine budget
+    /// (half-window cap `1e7`, FFT exponent cap `30`,
+    /// `MAX_REFINE_BASE_TIME` / `MAX_REFINE_FFT`) or drives the FFT exponent
+    /// outside `[0, 30]`. Rejects such plans before running the pipeline
+    /// (HARVEST-03); C++ `GetRefinedF0` (harvest.cpp:598-608) has no caps and
+    /// the Rust per-frame bails previously zeroed candidates silently.
+    ExceedsRefineBudget {
+        fs: f64,
+        f0_floor: f64,
+    },
 }
 
 impl std::fmt::Display for HarvestError {
@@ -64,6 +82,10 @@ impl std::fmt::Display for HarvestError {
             HarvestError::TooManyFrames { width, frames } => write!(
                 f,
                 "frame plan too large: {width} candidates × {frames} frames exceeds budget"
+            ),
+            HarvestError::ExceedsRefineBudget { fs, f0_floor } => write!(
+                f,
+                "refine plan too large: fs {fs} with f0_floor {f0_floor} exceeds the per-frame refine budget"
             ),
         }
     }
@@ -131,6 +153,48 @@ pub fn harvest(x: &[f64], fs: f64, option: &HarvestOption) -> Result<HarvestResu
         return Err(HarvestError::TooManyFrames {
             width,
             frames: f0_length,
+        });
+    }
+    // HARVEST-03: up-front refine-budget rejection (after `TooManyFrames` so
+    // existing budget errors keep precedence). The per-frame caps in
+    // `refine::get_refined_f0` used to zero candidates silently past the caps
+    // (half-window > 1e7, FFT exponent outside [0, 30], base time >
+    // `MAX_REFINE_BASE_TIME`, FFT > `MAX_REFINE_FFT`); C++ `GetRefinedF0` has
+    // no caps at all. Plans that are certain to hit a cap are rejected here
+    // with a typed error; the per-frame bails stay as unreachable backstops.
+    //
+    // Same expressions as the bail sites, but with CONSERVATIVE inputs: the
+    // post-decimation `actual_fs`, mirroring `general::harvest_general_body`
+    // (decimation ratio = `clamp(matlab_round(fs / 8000), 1, 12)`) — raw `fs`
+    // would overestimate up to 12× and falsely reject inputs that are
+    // feasible after decimation — and the minimum candidate divisor
+    // `0.9 * f0_floor`. Rationale for 0.9: nonzero raw candidates are gated
+    // into [f0_floor, f0_ceil], and section means average in-section values
+    // only, so means are ≥ f0_floor for rectangular candidate arrays; the
+    // defensive `.get().unwrap_or(0.0)` fallbacks in the sub2 path could
+    // dilute a mean below it in degenerate shapes, and the 0.9 margin
+    // (matching the adjusted floor already used for the channel grid)
+    // absorbs that. It over-rejects only a thin band of C++-computable
+    // inputs near the caps — the safe direction for a DoS guard.
+    //
+    // All comparisons happen in f64 before any integer cast (inf-safe:
+    // `inf > 1e7` is true), and `exponent > 30` is tested before the shift
+    // `1 << exponent`, which would overflow first.
+    let dimension_ratio = crate::matlab::matlab_round(fs / 8000.0) as i32;
+    let decimation_ratio = dimension_ratio.clamp(1, 12) as f64;
+    let actual_fs = fs / decimation_ratio;
+    let half_window_length = 1.5 * actual_fs / (0.9 * option.f0_floor) + 1.0;
+    let base_time_len = 2.0 * half_window_length + 1.0;
+    let exponent = 2.0 + base_time_len.log2().floor();
+    if half_window_length > 1e7
+        || exponent > 30.0
+        || exponent < 0.0
+        || base_time_len > MAX_REFINE_BASE_TIME as f64
+        || (1usize << exponent as u32) > MAX_REFINE_FFT
+    {
+        return Err(HarvestError::ExceedsRefineBudget {
+            fs,
+            f0_floor: option.f0_floor,
         });
     }
     let mut f0 = vec![0.0f64; f0_length];

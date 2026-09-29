@@ -344,6 +344,10 @@ pub(crate) fn get_refined_f0(
         return;
     }
     let half_window_length_f = 1.5 * fs / current_f0 + 1.0;
+    // Unreachable backstop (HARVEST-03): `harvest()` now rejects plans whose
+    // worst-case refine half-window exceeds this cap (`ExceedsRefineBudget`)
+    // before the pipeline runs; the bail is retained (cost-free) to protect
+    // against future caller drift of this internal helper.
     if !half_window_length_f.is_finite()
         || half_window_length_f <= 0.0
         || half_window_length_f > 1e7
@@ -363,6 +367,8 @@ pub(crate) fn get_refined_f0(
     let n = base_time_len as f64;
     let log2_n = n.log2();
     let exponent = 2 + log2_n.floor() as i32;
+    // Unreachable backstop (HARVEST-03): the `harvest()` precheck bounds the
+    // worst-case FFT exponent inside [0, 30] before the pipeline runs.
     if exponent < 0 || exponent > 30 {
         *refined_f0 = 0.0;
         *refined_score = 0.0;
@@ -373,6 +379,9 @@ pub(crate) fn get_refined_f0(
     // bound at the `harvest()` entry, so a degenerate rate (e.g. `fs ≈ 1e8`
     // with a low f0) would plan ~160MB time vecs plus a 2^26 FFT per frame.
     // Bail to unvoiced instead of attempting a multi-GB allocation.
+    // Unreachable backstop (HARVEST-03): plans whose worst-case base-time/FFT
+    // size exceeds these caps are now rejected up front by `harvest()`
+    // (`ExceedsRefineBudget`); this bail guards against caller drift.
     if base_time_len > MAX_REFINE_BASE_TIME || fft_size > MAX_REFINE_FFT {
         *refined_f0 = 0.0;
         *refined_score = 0.0;

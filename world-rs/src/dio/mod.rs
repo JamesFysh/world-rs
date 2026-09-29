@@ -576,9 +576,25 @@ pub(crate) fn get_f0_candidate_from_raw_event(
 /// `kLog2 = ln 2` (constantnumbers.h:24). The C++ uses a truncating `int` cast
 /// (floor for the non-negative values that occur in practice); the Python port
 /// uses `ceil`, but the Rust port must match the C++ floor.
+///
+/// The raw count is returned unclamped (DIO-02): the former `.min(256)`
+/// silently dropped the top candidate rows so `GetBestF0Contour` could select
+/// differently than C++. The count is bounded by the `TooManyFrames` plan
+/// check in `dio()`, which rejects `bands × frames > MAX_DIO_CELLS` (64M) and
+/// `frames > MAX_DIO_FRAMES` (8M) with overflow-safe u128 arithmetic;
+/// `channels_in_octave > 64` is rejected earlier and all option floats are
+/// validated finite. (`F0FloorTooLow` is NOT the bound — it caps `f0_floor`
+/// from below while `f0_ceil` is unbounded above, so the band count can still
+/// reach ~66.8k in f64 extremes; `TooManyFrames` is the operative guard.)
+/// DIO uses ONE shared FFT (`get_dio_fft_size`, keyed on
+/// `boundary_f0_list[0]` only) — band count never affects FFT sizing.
+///
+/// When `f0_ceil / f0_floor` itself overflows to infinity the saturating
+/// `f64 as usize` cast yields `usize::MAX`; the saturating add keeps that
+/// count intact (a plain `1 +` would wrap to 0 and slip past the budget
+/// check) so `dio()` always rejects such plans via `TooManyFrames`.
 pub(crate) fn get_number_of_bands(f0_floor: f64, f0_ceil: f64, channels_in_octave: f64) -> usize {
-    let n = 1 + ((f0_ceil / f0_floor).ln() / K_LOG2 * channels_in_octave) as usize;
-    n.min(256)
+    1usize.saturating_add(((f0_ceil / f0_floor).ln() / K_LOG2 * channels_in_octave) as usize)
 }
 
 /// C++: `boundary_f0_list` (dio.cpp:584-586).
@@ -1204,15 +1220,22 @@ pub fn dio(x: &[f64], fs: f64, option: &DioOption) -> Result<DioResult, DioError
         return Err(DioError::TooShortInput);
     }
     // Allocation budget: the estimator holds two `bands × frames` f64
-    // matrices plus per-frame contour vecs. `bands` is already clamped to
-    // 256 by `get_number_of_bands`; bound `frames` and the product so a
-    // degenerate plan (e.g. `frame_period → 0`) fails here instead of
-    // attempting a multi-GB allocation. 64M cells ≈ 1GB for the two
-    // matrices; an hour of audio at 5ms (56 bands × 720k frames ≈ 40M
-    // cells) still fits.
+    // matrices plus per-frame contour vecs. `bands` follows the C++ formula
+    // unclamped (DIO-02); bound `frames` and the product so a degenerate
+    // plan (e.g. `frame_period → 0`, or a wide f0 range at high
+    // `channels_in_octave`) fails here instead of attempting a multi-GB
+    // allocation. 64M cells ≈ 1GB for the two matrices; an hour of audio at
+    // 5ms (56 bands × 720k frames ≈ 40M cells) still fits.
     let f0_length = get_samples_for_dio(fs, x.len(), option.frame_period);
     let bands = get_number_of_bands(option.f0_floor, option.f0_ceil, option.channels_in_octave);
-    if f0_length > MAX_DIO_FRAMES || (bands as u128) * (f0_length as u128) > MAX_DIO_CELLS as u128 {
+    // `f0_length.max(1)` so a saturated band count (`f0_ceil / f0_floor`
+    // overflowing to infinity) is rejected even when the frame plan itself
+    // is degenerate (`f0_length == 0`, e.g. subnormal `frame_period`);
+    // otherwise `bands == usize::MAX` would pass a zero product and drive
+    // the band-major `vec![vec![..]; bands]` allocations out of memory.
+    if f0_length > MAX_DIO_FRAMES
+        || (bands as u128) * (f0_length.max(1) as u128) > MAX_DIO_CELLS as u128
+    {
         return Err(DioError::TooManyFrames {
             bands,
             frames: f0_length,
@@ -2204,6 +2227,21 @@ mod tests {
                 "fl={fl} fc={fc} cio={cio}"
             );
         }
+    }
+
+    #[test]
+    fn test_get_number_of_bands_unclamped_matches_cpp() {
+        // DIO-02: the removed `.min(256)` clamp silently dropped the top 207
+        // candidate rows on this accepted option set; C++ (dio.cpp:582-583)
+        // computes 463 (ln(800)/ln2 ≈ 9.6439, ×48 ≈ 462.9, floor 462, +1).
+        assert_eq!(get_number_of_bands(1.0, 800.0, 48.0), 463);
+        // Default options must still yield 7 bands (no realistic-audio
+        // exposure either way).
+        let opt = initialize_dio_option();
+        assert_eq!(
+            get_number_of_bands(opt.f0_floor, opt.f0_ceil, opt.channels_in_octave),
+            7
+        );
     }
 
     #[test]
