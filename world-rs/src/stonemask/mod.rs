@@ -13,7 +13,7 @@ const MAX_STONEMASK_FFT: usize = 1 << 20;
 /// Error returned by [`stone_mask`] when the input is invalid.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StoneMaskError {
-    /// Sample rate `fs` is non-finite or non-positive.
+    /// Sample rate `fs` is non-finite or outside `[1, 1e9]`.
     NonFiniteSampleRate,
     /// `f0` contains non-finite values.
     NonFiniteF0,
@@ -29,7 +29,7 @@ impl std::fmt::Display for StoneMaskError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StoneMaskError::NonFiniteSampleRate => {
-                write!(f, "sample rate must be finite and positive")
+                write!(f, "sample rate must be finite and within [1, 1e9]")
             }
             StoneMaskError::NonFiniteF0 => write!(f, "f0 contains non-finite values"),
             StoneMaskError::MismatchedLengths => {
@@ -466,5 +466,21 @@ mod tests {
         // x_length == 0 convention.
         let err = stone_mask(&[], 0, 16000.0, &[0.0], &[f64::NAN], 1);
         assert!(matches!(err, Err(StoneMaskError::NonFiniteF0)));
+    }
+
+    // STONEMASK-02: the guard rejects finite out-of-range rates as well as
+    // non-finite ones; the message must say so (B5 Display reword).
+    #[test]
+    fn non_finite_sample_rate_message_covers_range() {
+        let err = stone_mask(&[0.0], 1, 0.5, &[0.0], &[100.0], 1).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "sample rate must be finite and within [1, 1e9]"
+        );
+        let err = stone_mask(&[0.0], 1, 2e9, &[0.0], &[100.0], 1).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "sample rate must be finite and within [1, 1e9]"
+        );
     }
 }

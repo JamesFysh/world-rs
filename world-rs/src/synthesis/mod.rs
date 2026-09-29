@@ -721,9 +721,10 @@ pub(crate) fn get_one_frame_segment(
 ///
 /// `world-rs-core::matlab` holds a functionally equivalent `pub(crate)`
 /// implementation, but it is not visible from this crate (locked decision:
-/// support primitives are crate-private), so this module defines its own,
-/// ported line-for-line (including the endpoint clamp that replaces the C++
-/// out-of-bounds read for query points outside `[x[0], x[n-1]]`).
+/// support primitives are crate-private), so this module defines its own.
+/// Out-of-range queries fall back to the last grid value instead of the C++
+/// out-of-bounds read (see `docs/world-divergences.md` § "Intended safety
+/// deviations").
 fn interp1(x: &[f64], y: &[f64], xi: &[f64], yi: &mut [f64]) {
     let n = x.len();
     assert_eq!(y.len(), n);
@@ -794,7 +795,8 @@ pub(crate) fn get_temporal_parameters_for_time_base(
     } else {
         // C++ reads coarse_*[f0_length - 2] unconditionally (undefined
         // behaviour for f0_length == 1); the Rust port extrapolates a constant
-        // instead (documented deviation).
+        // instead (see `docs/world-divergences.md` § "Intended safety
+        // deviations").
         coarse_f0[f0_length] = coarse_f0[f0_length - 1];
         coarse_vuv[f0_length] = coarse_vuv[f0_length - 1];
     }
@@ -1270,8 +1272,11 @@ pub fn constant_aperiodicity(f0_length: usize, fft_size: usize) -> Vec<Vec<f64>>
     vec![vec![value; bins]; f0_length]
 }
 
-/// Stateful streaming synthesizer that reuses FFT plans and PRNG state across
-/// calls. Mirrors the design in `WORLD-STREAMING-PLAN.md`.
+/// Stateful streaming synthesizer holding the FFT size, sample rate, and
+/// frame period across calls. Each `synthesize_chunk` delegates to the batch
+/// [`synthesis`] implementation (fresh FFT plans and PRNG state per call —
+/// no plan/PRNG reuse); `reset` is a no-op kept for API compatibility.
+/// Mirrors the design in `WORLD-STREAMING-PLAN.md`.
 pub struct Synthesizer {
     fft_size: usize,
     fs: f64,

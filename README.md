@@ -11,6 +11,7 @@ A pure-Rust port of the [WORLD](https://github.com/mmorise/World) speech vocoder
 - [D4C](docs/D4C.md) — aperiodicity
 - [Synthesis](docs/SYNTHESIS.md) — waveform synthesis
 - [Resample](docs/RESAMPLE.md) — polyphase resampler
+- Codec — out of scope (unported; see `docs/world-divergences.md`)
 
 ## Usage
 
