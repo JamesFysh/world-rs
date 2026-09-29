@@ -74,7 +74,7 @@ pub fn stone_mask(
     }
     // FIX-01 / STONEMASK-03: x_length is a logical length; C++ reads
     // x[index] with the index clamped into [0, x_length-1]
-    // (stonemask.cpp:68) — pure UB when x_length exceeds the buffer.
+    // (stonemask.cpp:68 clamp, :71 read) — pure UB when x_length exceeds the buffer.
     if x_length > x.len() {
         return Err(StoneMaskError::InvalidXLength {
             x_length,
