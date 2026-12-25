@@ -251,7 +251,9 @@ pub(crate) fn fix_step1(
         let f0_im1 = f0_base[i - 1];
         let f0_im2 = f0_base[i - 2];
         let reference_f0 = f0_im1 * 2.0 - f0_im2;
-        let cond1 = ((f0_i - reference_f0).abs() / reference_f0) > allowed_range;
+        // C++ takes fabs of the whole quotient: reference_f0 is negative right
+        // after a one-frame gap, and the frame must still count as a jump.
+        let cond1 = ((f0_i - reference_f0) / reference_f0).abs() > allowed_range;
         let cond2 = ((f0_i - f0_im1).abs() / f0_im1) > allowed_range;
         if cond1 && cond2 {
             f0_step1[i] = 0.0;
@@ -738,6 +740,17 @@ mod tests {
         let mut order2 = [0usize, 1];
         make_sorted_order(&boundary_list2, 2, &mut order2);
         assert_eq!(order2, [0, 1]);
+    }
+
+    #[test]
+    fn fix_step1_drops_a_frame_whose_reference_is_negative() {
+        // f0_base[2] = 0 after 300 Hz: the reference for frame 3 is
+        // 2 * 0 - 300 = -300, |(150 + 300) / -300| = 1.5 > 0.008, and
+        // |150 - 0| / 0 = inf, so C++ FixStep1 writes 0.
+        let f0_base = [0.0, 300.0, 0.0, 150.0, 150.0];
+        let mut out = [1.0; 5];
+        fix_step1(&f0_base, f0_base.len(), 0.008, &mut out);
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.0, 150.0]);
     }
 
     #[test]
